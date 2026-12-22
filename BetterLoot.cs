@@ -267,8 +267,8 @@ namespace Oxide.Plugins
             new[]
             {
                 "assets/prefabs/npc/m2bradley/bradleyapc.prefab",
-                "assets/prefabs/npc/m2bradley/m2bradley.prefab",
                 "assets/prefabs/npc/m2bradley/servergibs_bradley.prefab",
+                "assets/prefabs/npc/m2bradley/m2bradley.prefab",
                 "servergibs_bradley"
             },
             new[]
@@ -6411,6 +6411,8 @@ namespace Oxide.Plugins
 
         // Avoid invalid/missing manifest paths and resolve moved prefabs only
         // when the filename identifies a unique manifest entry.
+        // GameManager.FindPrefab logs when a prefab lives in an asset scene
+        // the dedicated server has not loaded, such as client gibs and models.
         private static GameObject FindLoadedPrefab(string prefabPath)
         {
             if (string.IsNullOrEmpty(prefabPath)
@@ -6420,6 +6422,11 @@ namespace Oxide.Plugins
 
             prefabPath = ResolveManifestPrefab(prefabPath);
             if (prefabPath == null)
+                return null;
+
+            prefabPath = prefabPath.ToLowerInvariant();
+            if (FileSystem.Backend is AssetBundleBackend bundles
+                && bundles.IsWaitingForAssetScene(prefabPath))
                 return null;
 
             return GameManager.server.FindPrefab(prefabPath);
