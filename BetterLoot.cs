@@ -29,7 +29,7 @@ using Rust;
 
 namespace Oxide.Plugins
 {
-    [Info("BetterLoot", "MagicServices.co // TGWA", "4.5.4")]
+    [Info("BetterLoot", "MagicServices.co // TGWA", "4.5.6")]
     [Description("Loot container editor with rarity support, plus optional ore and collectable spawning | Previously maintained and updated by Khan & Tryhard")]
     public class BetterLoot : RustPlugin
     {
@@ -84,6 +84,9 @@ namespace Oxide.Plugins
         private OreSpawnStoredData _oreStoredData;
         private readonly Dictionary<BaseEntity, OreNodeData> spawnedOres = new Dictionary<BaseEntity, OreNodeData>();
         private readonly Dictionary<BaseEntity, OreGatherSession> _oreGatherSessions = new Dictionary<BaseEntity, OreGatherSession>();
+        private const string ScarecrowPrefab = "assets/prefabs/npc/scarecrow/scarecrow.prefab";
+        private const string DungeonScarecrowPrefab = "assets/prefabs/npc/scarecrow/scarecrow_dungeon.prefab";
+        private const string NonRoamingDungeonScarecrowPrefab = "assets/prefabs/npc/scarecrow/scarecrow_dungeonnoroam.prefab";
         private readonly Dictionary<ulong, string> _corpseNpcPrefabs = new Dictionary<ulong, string>();
         private const string PlayerHarvestPrefab = "assets/prefabs/player/player.prefab";
         private static readonly string[][] HarvestPrefabAliases =
@@ -201,9 +204,10 @@ namespace Oxide.Plugins
             },
             new[]
             {
-                "assets/prefabs/npc/scarecrow/scarecrow.prefab",
-                "assets/prefabs/npc/scarecrow/scarecrow_dungeon.prefab",
-                "assets/prefabs/npc/scarecrow/scarecrow_dungeonnoroam.prefab"
+                ScarecrowPrefab,
+                DungeonScarecrowPrefab,
+                NonRoamingDungeonScarecrowPrefab,
+                "assets/prefabs/npc/murderer/murderer_corpse.prefab"
             },
             new[]
             {
@@ -372,6 +376,8 @@ namespace Oxide.Plugins
         private const string WHEAT_COLLECTABLE_PREFAB = "assets/bundled/prefabs/autospawn/collectable/wheat/wheat-collectable.prefab";
         private const string HQM_ORE_PREFAB = "assets/bundled/prefabs/autospawn/resource/ore_hqm/hqm-ore.prefab";
         private const string WOOD_PILE_PREFAB = "assets/bundled/prefabs/autospawn/resource/wood_log_pile/wood-pile.prefab";
+        private const string DRIFTWOOD_PREFAB = "assets/bundled/prefabs/autospawn/resource/driftwood/driftwood_1.prefab";
+        private const string DEAD_LOG_PREFAB = "assets/bundled/prefabs/autospawn/resource/logs_wet/dead_log_a.prefab";
         private const string CACTUS_PREFAB = "assets/bundled/prefabs/autospawn/resource/v3_arid_cactus/cactus-1.prefab";
         private const string TREE_PREFAB = "assets/bundled/prefabs/autospawn/resource/v3_tundra_forestside/douglas_fir_d_small.prefab";
         private const string HQM_COLLECTABLE_PREFAB = "assets/bundled/prefabs/autospawn/collectable/stone/hqm-collectable.prefab";
@@ -538,6 +544,20 @@ namespace Oxide.Plugins
             public double AllowedDuplicateNudgeDifference = 10;
         }
 
+        public class ItemTextSettings
+        {
+            [JsonProperty("Text Data", DefaultValueHandling = DefaultValueHandling.Ignore, NullValueHandling = NullValueHandling.Ignore)]
+            public string? TextData = null;
+
+            // An omitted/empty setting preserves native text, including notes supplied by other plugins.
+            public void ApplyTextData(Item item)
+            {
+                if (item == null || string.IsNullOrEmpty(TextData)) return;
+                item.text = TextData;
+                item.MarkDirty();
+            }
+        }
+
         public class OreSpawnConfiguration
         {
             [JsonProperty("Enable Custom Ore Spawning")]
@@ -596,6 +616,10 @@ namespace Oxide.Plugins
                 Enabled = false,
                 BiomeProbabilities = new OreBiomeProbabilities { AridBiome = 0.1f, TemperateBiome = 0.45f, ArcticBiome = 0.25f, TundraBiome = 0.4f, JungleBiome = 0.4f }
             }, ChopGather("wood", 1000, 1000, 850, 750, 700, 450, 400));
+            [JsonProperty("Driftwood Settings")]
+            public OreTypeSettings Driftwood = new OreTypeSettings { GatherOnly = true, Enabled = false, Prefab = DRIFTWOOD_PREFAB, GatherOutputs = null };
+            [JsonProperty("Dead Log Settings")]
+            public OreTypeSettings DeadLog = new OreTypeSettings { GatherOnly = true, Enabled = false, Prefab = DEAD_LOG_PREFAB, GatherOutputs = null };
             [JsonProperty("Collectable Settings")]
             public OreCollectableConfiguration Collectables = new OreCollectableConfiguration();
             [JsonProperty("Debug Mode")]
@@ -637,7 +661,11 @@ namespace Oxide.Plugins
             private void PrepareGatherSerialization(StreamingContext context)
             {
                 // The section, rather than a customizable prefab path, determines the JSON shape.
-                foreach (var settings in new[] { Stone, Metal, Sulfur, HQM, WoodPile, Cactus, Tree })
+                Driftwood ??= new OreTypeSettings { Prefab = DRIFTWOOD_PREFAB };
+                DeadLog ??= new OreTypeSettings { Prefab = DEAD_LOG_PREFAB };
+                Driftwood.GatherOnly = DeadLog.GatherOnly = true;
+                Driftwood.Enabled = DeadLog.Enabled = false;
+                foreach (var settings in new[] { Stone, Metal, Sulfur, HQM, WoodPile, Cactus, Tree, Driftwood, DeadLog })
                     if (settings != null) settings.IsPickup = false;
 
                 if (LivestockProduction == null) return;
@@ -937,6 +965,8 @@ namespace Oxide.Plugins
 
         public class OreTypeSettings
         {
+            [JsonIgnore]
+            public bool GatherOnly;
             // Set by the containing config before writing; legacy fields remain readable.
             [JsonIgnore]
             public bool IsPickup;
@@ -967,6 +997,11 @@ namespace Oxide.Plugins
             public int PickupMaxAmount;
 
             public bool ShouldSerializeOverrideGatherAmounts() => !IsPickup;
+            public bool ShouldSerializeEnabled() => !GatherOnly;
+            public bool ShouldSerializeGridSize() => !GatherOnly;
+            public bool ShouldSerializePrefab() => !GatherOnly;
+            public bool ShouldSerializeBiomeProbabilities() => !GatherOnly;
+            public bool ShouldSerializeBonusLoot() => !GatherOnly;
             public bool ShouldSerializeGatherMultiplier() => !IsPickup;
             public bool ShouldSerializeGatherOutputs() => !IsPickup;
             public bool ShouldSerializeOverridePickupAmounts() => IsPickup;
@@ -2341,7 +2376,7 @@ namespace Oxide.Plugins
         #region Loot Classes
         public record ItemConvertInfo(Item Item, bool CanBeBp);
         
-        private class VanillaLootItem
+        private class VanillaLootItem : ItemTextSettings
         {
             [JsonProperty("Shortname")]
             public string Shortname = string.Empty;
@@ -2823,7 +2858,7 @@ namespace Oxide.Plugins
                     || item.Amount.additionalItems?.Values.Any(bonus => bonus is null) == true);
 
         #region Loot Entry
-        public class LootEntrySettings
+        public class LootEntrySettings : ItemTextSettings
         {
             [JsonProperty("Skin ID (0 = default)")]
             public ulong SkinId = 0;
@@ -2855,6 +2890,7 @@ namespace Oxide.Plugins
 
             public void ApplyAllProperties(Item item)
             {
+                ApplyTextData(item);
                 ApplyAmmo(item);
                 ApplyAttachments(item);
                 
@@ -3309,7 +3345,20 @@ namespace Oxide.Plugins
             if (corpse?.net != null && npcPlayer != null && !string.IsNullOrEmpty(npcPlayer.PrefabName))
                 _corpseNpcPrefabs[corpse.net.ID.Value] = npcPlayer.PrefabName;
 
-            return Initialized && npcPlayer != null && corpse != null && _config.Generic.WatchedPrefabs.TryGetValue(npcPlayer.PrefabName, out bool enabled) && enabled && PopulateContainer(npcPlayer.PrefabName, corpse, npcPlayer) ? corpse : null;
+            if (!Initialized || npcPlayer == null || corpse == null)
+                return null;
+
+            string prefab = npcPlayer.PrefabName;
+            var watched = _config.Generic.WatchedPrefabs;
+            if (watched.TryGetValue(prefab, out bool enabled) && !enabled)
+                return null;
+
+            if (npcPlayer is ScarecrowNPC && !lootTables.LootTables.ContainsKey(prefab)
+                && (prefab == DungeonScarecrowPrefab
+                    || prefab == NonRoamingDungeonScarecrowPrefab))
+                prefab = ScarecrowPrefab;
+
+            return watched.TryGetValue(prefab, out enabled) && enabled && PopulateContainer(prefab, corpse, prefab == npcPlayer.PrefabName ? npcPlayer : null) ? corpse : null;
         }
 
         private object? OnItemUnwrap(Item item, BasePlayer player, ItemModUnwrap itemModUnwrap)
@@ -3592,6 +3641,16 @@ namespace Oxide.Plugins
             return result;
         }
 
+        private static LootContainer.LootSpawnSlot[]? GetNpcLootSlots(BaseEntity? source)
+        {
+            return source switch
+            {
+                ScarecrowNPC scarecrow => scarecrow.LootSpawnSlots,
+                global::HumanNPC npc => npc.LootSpawnSlots,
+                _ => null
+            };
+        }
+
         private List<VanillaLootSlot> CaptureVanillaLootSlotsFromPrefab(string prefab)
         {
             try
@@ -3625,8 +3684,8 @@ namespace Oxide.Plugins
                         return CaptureVanillaLootSlots(lootFill.LootDefinition, lootFill.MaxDefinitionsToSpawn);
                 }
 
-                if (basePrefab.GetComponent<global::HumanNPC>() is global::HumanNPC npc && npc.LootSpawnSlots is { Length: > 0 })
-                    return CaptureVanillaLootSlots(npc.LootSpawnSlots);
+                if (GetNpcLootSlots(basePrefab.GetComponent<BaseEntity>()) is { Length: > 0 } slots)
+                    return CaptureVanillaLootSlots(slots);
 
 #if OXIDE_PUBLICIZED
                 if (basePrefab.TryGetComponent<FSMComponent>(out var fsm) &&
@@ -3945,10 +4004,10 @@ namespace Oxide.Plugins
                     }
                     #endregion
                     
-                    if (basePrefab.GetComponent<global::HumanNPC>() is global::HumanNPC npc)
-                    { // NPC Version 1
+                    if (GetNpcLootSlots(basePrefab.GetComponent<BaseEntity>()) is { } npcSlots)
+                    {
                         if (shouldBeEnabled)
-                            PopulateNPCType(npc.LootSpawnSlots);
+                            PopulateNPCType(npcSlots);
                     }
 #if OXIDE_PUBLICIZED
                     else if (basePrefab.TryGetComponent<FSMComponent>(out var fsm) && fsm is Scientist2FSM or Scientist2FSM_Heavy or Scientist2FSM_Shotgun)
@@ -4225,12 +4284,14 @@ namespace Oxide.Plugins
                     {
                         item.AppliedProperties = null;
                         if (string.IsNullOrWhiteSpace(item.Shortname) ||
-                            (string.IsNullOrWhiteSpace(item.DisplayName) && item.DurabilitySettings is null && item.ItemEntryModifications is null))
+                            (string.IsNullOrWhiteSpace(item.DisplayName) && string.IsNullOrEmpty(item.TextData)
+                                && item.DurabilitySettings is null && item.ItemEntryModifications is null))
                             continue;
 
                         var properties = new LootEntrySettings
                         {
                             DisplayName = item.DisplayName,
+                            TextData = item.TextData,
                             DurabilitySettings = item.DurabilitySettings,
                             ItemEntryModifications = item.ItemEntryModifications
                         };
@@ -4293,6 +4354,7 @@ namespace Oxide.Plugins
                 {
                     var basePrefab = FindLoadedPrefab(lootTable.Key);
                     validLootSource = (basePrefab?.HasComponent<global::HumanNPC>() ?? false) ||  // NPC v1
+                                      (basePrefab?.HasComponent<ScarecrowNPC>() ?? false) ||
                                       (basePrefab?.HasComponent<ScientistNPC2>() ?? false) || // NPC v2
                                       (basePrefab?.HasComponent<LootContainer>() ?? false) || // Loot Box
                                       (basePrefab?.HasComponent<LootFill>() ?? false); // Deep Sea Patrol Boat
@@ -4459,7 +4521,7 @@ namespace Oxide.Plugins
                 if (lootSource is LootFill liveFill && SpawnVanillaLootFillDefinition(liveFill, dest))
                     return true;
 
-                if (lootSource is global::HumanNPC liveNpc && liveNpc.LootSpawnSlots is { Length: > 0 } liveSlots)
+                if (GetNpcLootSlots(lootSource as BaseEntity) is { Length: > 0 } liveSlots)
                 {
                     SpawnVanillaLootSlots(liveSlots, dest);
                     return true;
@@ -4477,8 +4539,7 @@ namespace Oxide.Plugins
                     SpawnVanillaLootFillDefinition(prefabFill, dest))
                     return true;
 
-                if (basePrefab.GetComponent<global::HumanNPC>() is global::HumanNPC npc &&
-                    npc.LootSpawnSlots is { Length: > 0 } npcSlots)
+                if (GetNpcLootSlots(basePrefab.GetComponent<BaseEntity>()) is { Length: > 0 } npcSlots)
                 {
                     SpawnVanillaLootSlots(npcSlots, dest);
                     return true;
@@ -4990,7 +5051,10 @@ namespace Oxide.Plugins
 
             // Add scrap
             if (scrapAmt > 0)
-                items.Add(new (ItemManager.CreateByItemID(-932201673, scrapAmt * _config.Loot.ScrapMultiplier), false)); // Scrap item ID
+            {
+                var scrap = ItemManager.CreateByItemID(-932201673, scrapAmt * _config.Loot.ScrapMultiplier);
+                items.Add(new (scrap, false)); // Scrap item ID
+            }
 
             // Blueprint conversion pass
             if (_config.Loot.EnableBlueprintConversion && con.ItemSettings.MaxBlueprints > 0)
@@ -5038,6 +5102,7 @@ namespace Oxide.Plugins
 
                                 Item blueprint = ItemManager.Create(BlueprintBaseDef);
                                 blueprint.blueprintTarget = blueprintTarget;
+                                blueprint.text = originalItem.Item.text;
 
                                 originalItem.Item.Remove();
                                 items[itemIdx] = new ItemConvertInfo(blueprint, false);
@@ -5911,7 +5976,9 @@ namespace Oxide.Plugins
             CollectHalloweenMetal = 30,
             CollectHalloweenStone = 31,
             CollectHalloweenSulfur = 32,
-            CollectHalloweenWood = 33
+            CollectHalloweenWood = 33,
+            Driftwood = 34,
+            DeadLog = 35
         }
 
         private static readonly string[] OreTypeNames =
@@ -5921,14 +5988,16 @@ namespace Oxide.Plugins
             "Black Berry", "Blue Berry", "Green Berry", "Red Berry", "White Berry", "Yellow Berry",
             "Mushroom", "Corn", "Potato", "Pumpkin", "Orchid", "Rose", "Sunflower", "Wheat",
             "Wood Pile", "Cactus", "Tree", "HQM Pickup", "Coconut", "Diesel",
-            "Halloween Bone", "Halloween Metal", "Halloween Stone", "Halloween Sulfur", "Halloween Wood"
+            "Halloween Bone", "Halloween Metal", "Halloween Stone", "Halloween Sulfur", "Halloween Wood", "Driftwood", "Dead Log"
         };
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private static bool IsOreNodeType(OreType type) => type is OreType.Stone or OreType.Metal or OreType.Sulfur or OreType.HQM;
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private static bool IsHarvestType(OreType type) => type is OreType.WoodPile or OreType.Cactus or OreType.Tree;
+        private static bool IsHarvestType(OreType type) => type is OreType.WoodPile or OreType.Cactus or OreType.Tree or OreType.Driftwood or OreType.DeadLog;
+
+        private static bool IsGatherOnlyType(OreType type) => type is OreType.Driftwood or OreType.DeadLog;
 
         private enum OreShowKind : byte { All, Ore, Collectable, Harvest }
 
@@ -5998,6 +6067,8 @@ namespace Oxide.Plugins
             OreType.WoodPile => Ore.WoodPile,
             OreType.Cactus => Ore.Cactus,
             OreType.Tree => Ore.Tree,
+            OreType.Driftwood => Ore.Driftwood,
+            OreType.DeadLog => Ore.DeadLog,
             OreType.CollectStone => Ore.Collectables.Stone,
             OreType.CollectMetal => Ore.Collectables.Metal,
             OreType.CollectSulfur => Ore.Collectables.Sulfur,
@@ -6037,6 +6108,8 @@ namespace Oxide.Plugins
             yield return (OreType.WoodPile, Ore.WoodPile);
             yield return (OreType.Cactus, Ore.Cactus);
             yield return (OreType.Tree, Ore.Tree);
+            yield return (OreType.Driftwood, Ore.Driftwood);
+            yield return (OreType.DeadLog, Ore.DeadLog);
             yield return (OreType.CollectStone, Ore.Collectables.Stone);
             yield return (OreType.CollectMetal, Ore.Collectables.Metal);
             yield return (OreType.CollectSulfur, Ore.Collectables.Sulfur);
@@ -6103,6 +6176,8 @@ namespace Oxide.Plugins
 
                     if (settings.GatherOutputs is { Count: > 0 } && !replaceExistingGather)
                         continue;
+                    if (IsGatherOnlyType(pair.Type) && settings.GatherOutputs != null && !replaceExistingGather)
+                        continue; // Explicit empty family profiles are intentional.
 
                     var gather = CaptureGatherOutputsFromPrefab(settings.Prefab);
                     if (gather.Count == 0)
@@ -6600,8 +6675,17 @@ namespace Oxide.Plugins
             return changed;
         }
 
+        private void EnsureGatherOnlyProfiles()
+        {
+            Ore.Driftwood ??= new OreTypeSettings { Prefab = DRIFTWOOD_PREFAB, GatherOutputs = null };
+            Ore.DeadLog ??= new OreTypeSettings { Prefab = DEAD_LOG_PREFAB, GatherOutputs = null };
+            Ore.Driftwood.GatherOnly = Ore.DeadLog.GatherOnly = true;
+            Ore.Driftwood.Enabled = Ore.DeadLog.Enabled = false;
+        }
+
         private void InitOreSpawnSystem()
         {
+            EnsureGatherOnlyProfiles();
             Ore.NpcHarvest = Ore.NpcHarvest == null
                 ? new Dictionary<string, NpcHarvestSettings>(StringComparer.OrdinalIgnoreCase)
                 : new Dictionary<string, NpcHarvestSettings>(Ore.NpcHarvest, StringComparer.OrdinalIgnoreCase);
@@ -6702,6 +6786,7 @@ namespace Oxide.Plugins
 
         private void RestartOreSpawnSystem()
         {
+            EnsureGatherOnlyProfiles();
             if (RepairMissingOrePrefabs()) DataSystem.SaveOreSpawn();
             EnsureLivestockProductionDefaults();
             RefreshLivestockProductionTimers();
@@ -7022,7 +7107,7 @@ namespace Oxide.Plugins
         {
             foreach (var pair in EnumerateResourceTypes())
             {
-                if (pair.Settings is { Enabled: true })
+                if (!IsGatherOnlyType(pair.Type) && pair.Settings is { Enabled: true })
                     return true;
             }
             return false;
@@ -7033,6 +7118,7 @@ namespace Oxide.Plugins
 
         private bool IsResourceCustomEnabled(OreType type)
         {
+            if (IsGatherOnlyType(type)) return false;
             var settings = GetOreTypeSettings(type);
             return settings is { Enabled: true };
         }
@@ -7545,7 +7631,7 @@ namespace Oxide.Plugins
 
             foreach (var pair in EnumerateResourceTypes())
             {
-                if (pair.Settings is not { Enabled: true })
+                if (IsGatherOnlyType(pair.Type) || pair.Settings is not { Enabled: true })
                     continue;
                 if (_nativeSuppressedTypes.Contains(pair.Type))
                     continue;
@@ -7630,6 +7716,7 @@ namespace Oxide.Plugins
 
         private bool SpawnOre(OreSpawnPosition spawnData)
         {
+            if (IsGatherOnlyType(spawnData.Type)) return false;
             var prefab = ResolveOrePrefab(spawnData.Type, spawnData.Prefab);
             if (spawnData.Type == OreType.CollectMushroom)
                 prefab = UnityEngine.Random.Range(0, 2) == 0 ? MUSHROOM_CLUSTER_5_PREFAB : MUSHROOM_CLUSTER_6_PREFAB;
@@ -7869,8 +7956,9 @@ namespace Oxide.Plugins
 
         private struct LivestockCooldownState
         {
-            public bool Applied;
-            public float Original;
+            public float? Original;
+            public float Rate;
+            public PersistentTimer Timer;
         }
 
         private struct DungCreateFrame
@@ -7889,11 +7977,13 @@ namespace Oxide.Plugins
         private static readonly System.Reflection.FieldInfo SheepWoolTimerField = AccessTools.Field(typeof(Sheep), "shearTimer");
         private static readonly System.Reflection.FieldInfo AnimalDungTimerField = AccessTools.Field(typeof(LivestockAnimal), "dungTimer");
 
-        // Timers retain the fraction of their current cycle when a setting changes.
-        // Store only the multiplier: native dung condition and random variance remain intact.
+        private static bool IsLivestockIntervalValid(float seconds) => seconds >= 0f && !float.IsInfinity(seconds);
+        private static float ConfiguredDungInterval(float seconds) => seconds == 0f ? 1f : seconds;
+
+        // Retain the fraction of the current cycle, including native dung modifiers.
         private static float LivestockTimerMultiplier(float configured, float vanilla)
         {
-            if (float.IsNaN(configured) || float.IsInfinity(configured) || configured < 0f || vanilla <= 0f || float.IsNaN(vanilla) || float.IsInfinity(vanilla))
+            if (!IsLivestockIntervalValid(configured) || !(vanilla > 0f) || float.IsInfinity(vanilla))
                 return 1f;
             var ratio = (double)configured / vanilla;
             return (float)Math.Min(float.MaxValue, ratio);
@@ -7919,57 +8009,33 @@ namespace Oxide.Plugins
         {
             if (animal == null || animal.IsDestroyed || !animal.isServer) return;
             var rates = _livestockTimerRates.GetOrCreateValue(animal);
-            bool yieldOverride = !restoreVanilla && TryGetLivestockProduction(animal, LivestockGene.Yield, out _);
             LivestockGeneProduction yield = null;
-            if (yieldOverride) TryGetLivestockProduction(animal, LivestockGene.Yield, out yield);
+            bool yieldOverride = !restoreVanilla && TryGetLivestockProduction(animal, LivestockGene.Yield, out yield);
             if (animal is Cow cow)
             {
                 float rate = yieldOverride ? LivestockTimerMultiplier(yield.MilkCooldownSeconds, cow.MilkCooldown / Math.Max(0.01f, cow.GeneScale(LivestockGene.Yield))) : 1f;
-                RefreshLivestockTimer(CowMilkTimerField?.GetValue(cow) as PersistentTimer, ref rates.Milk, rate, false);
+                RefreshLivestockTimer(CowMilkTimerField?.GetValue(cow) as PersistentTimer, ref rates.Milk, rate);
             }
             if (animal is Sheep sheep)
             {
                 float rate = yieldOverride ? LivestockTimerMultiplier(yield.WoolCooldownSeconds, sheep.ShearCooldown / Math.Max(0.01f, sheep.GeneScale(LivestockGene.Yield))) : 1f;
-                RefreshLivestockTimer(SheepWoolTimerField?.GetValue(sheep) as PersistentTimer, ref rates.Wool, rate, false);
+                RefreshLivestockTimer(SheepWoolTimerField?.GetValue(sheep) as PersistentTimer, ref rates.Wool, rate);
             }
             float dungRate = !restoreVanilla && TryGetLivestockProduction(animal, LivestockGene.Dung, out var dung)
-                ? LivestockTimerMultiplier(dung.DungIntervalSeconds < 0f ? float.NaN : Math.Max(1f, dung.DungIntervalSeconds), animal.DungInterval / Math.Max(0.01f, animal.GeneScale(LivestockGene.Dung))) : 1f;
-            RefreshLivestockTimer(AnimalDungTimerField?.GetValue(animal) as PersistentTimer, ref rates.Dung, dungRate, true);
+                ? LivestockTimerMultiplier(ConfiguredDungInterval(dung.DungIntervalSeconds), animal.DungInterval / Math.Max(0.01f, animal.GeneScale(LivestockGene.Dung))) : 1f;
+            RefreshLivestockTimer(AnimalDungTimerField?.GetValue(animal) as PersistentTimer, ref rates.Dung, dungRate);
         }
 
-        private static void RefreshLivestockTimer(PersistentTimer timer, ref float previous, float desired, bool automatic)
+        private static void RefreshLivestockTimer(PersistentTimer timer, ref float previous, float desired)
         {
             if (timer == null) return;
             if (timer.IsRunning && previous != desired)
             {
                 float remaining = RescaleLivestockRemaining(timer.Remaining, previous, desired);
-                timer.Start(automatic ? Math.Max(1f, remaining) : remaining);
+                float duration = RescaleLivestockRemaining(timer.Duration, previous, desired);
+                timer.Resume(remaining, Math.Max(remaining, duration));
             }
             previous = desired;
-        }
-
-        private void RememberLivestockTimerStart(LivestockAnimal animal, int id, bool applied, float original)
-        {
-            var rates = _livestockTimerRates.GetOrCreateValue(animal);
-            float rate = 1f;
-            if (applied && TryGetLivestockProduction(animal, id == 4 ? LivestockGene.Dung : LivestockGene.Yield, out var production))
-            {
-                float configured = id == 4 ? Math.Max(1f, production.DungIntervalSeconds) : id == 5 ? production.MilkCooldownSeconds : production.WoolCooldownSeconds;
-                rate = LivestockTimerMultiplier(configured, original / Math.Max(0.01f, animal.GeneScale(id == 4 ? LivestockGene.Dung : LivestockGene.Yield)));
-            }
-            if (id == 5) rates.Milk = rate;
-            else if (id == 6) rates.Wool = rate;
-            else
-            {
-                rates.Dung = rate;
-                var timer = AnimalDungTimerField?.GetValue(animal) as PersistentTimer;
-                if (applied && timer?.IsRunning == true)
-                {
-                    if (float.IsNaN(timer.Remaining)) timer.Start(1f);
-                    else if (float.IsInfinity(timer.Remaining)) timer.Start(float.MaxValue);
-                    else if (timer.Remaining < 1f) timer.Start(1f);
-                }
-            }
         }
 
         [HarmonyPatch(typeof(LivestockAnimal), nameof(LivestockAnimal.Save))]
@@ -7977,14 +8043,16 @@ namespace Oxide.Plugins
         {
             private static void Postfix(LivestockAnimal __instance, BaseNetworkable.SaveInfo info)
             {
-                // Rust persists remaining time only, without a rate. Normalize the saved
-                // copy to vanilla so the next load applies the current rate exactly once.
+                // Rust persists the remaining time and full duration without a rate.
+                // Normalize both so load applies the current rate exactly once.
                 if (!info.forDisk || _instance == null || info.msg?.livestockAnimal?.timers == null
                     || !_instance._livestockTimerRates.TryGetValue(__instance, out var rates)) return;
                 foreach (var timer in info.msg.livestockAnimal.timers)
                 {
                     float rate = timer.id == 4 ? rates.Dung : timer.id == 5 ? rates.Milk : timer.id == 6 ? rates.Wool : 1f;
+                    if (rate == 1f) continue;
                     timer.remaining = RescaleLivestockRemaining(timer.remaining, rate, 1f);
+                    timer.duration = RescaleLivestockRemaining(timer.duration, rate, 1f);
                 }
             }
         }
@@ -7992,10 +8060,23 @@ namespace Oxide.Plugins
         [HarmonyPatch(typeof(LivestockAnimal), nameof(LivestockAnimal.Load))]
         private static class LivestockProduction_Load_Patch
         {
+            private static void Prefix(LivestockAnimal __instance, BaseNetworkable.LoadInfo info)
+            {
+                if (!info.fromDisk || _instance == null || info.msg?.livestockAnimal?.timers == null
+                    || !_instance._livestockTimerRates.TryGetValue(__instance, out var rates)) return;
+                // A positive saved remainder replaces any timer started during server initialization.
+                foreach (var timer in info.msg.livestockAnimal.timers)
+                {
+                    if (!(timer.remaining > 0f)) continue;
+                    if (timer.id == 4) rates.Dung = 1f;
+                    else if (timer.id == 5) rates.Milk = 1f;
+                    else if (timer.id == 6) rates.Wool = 1f;
+                }
+            }
+
             private static void Postfix(LivestockAnimal __instance, BaseNetworkable.LoadInfo info)
             {
                 if (!info.fromDisk || _instance == null) return;
-                _instance._livestockTimerRates.Remove(__instance);
                 _instance.NextTick(() => _instance?.RefreshLivestockProductionTimers(__instance));
             }
         }
@@ -8006,14 +8087,13 @@ namespace Oxide.Plugins
             private static void Postfix(LivestockAnimal __instance, [HarmonyArgument(0)] LivestockAnimal target)
             {
                 if (_instance == null || target == null) return;
-                var targetRates = _instance._livestockTimerRates.GetOrCreateValue(target);
-                if (_instance._livestockTimerRates.TryGetValue(__instance, out var sourceRates))
+                // Rust carries sheep regrowth over and handles milk and dung on the replacement.
+                if (__instance is Sheep && target is Sheep)
                 {
-                    // Rust copies yield timers, but restarts dung after copying genes.
-                    targetRates.Milk = sourceRates.Milk;
-                    targetRates.Wool = sourceRates.Wool;
+                    var targetRates = _instance._livestockTimerRates.GetOrCreateValue(target);
+                    targetRates.Wool = _instance._livestockTimerRates.TryGetValue(__instance, out var sourceRates)
+                        ? sourceRates.Wool : 1f;
                 }
-                else targetRates.Milk = targetRates.Wool = 1f;
                 _instance.RefreshLivestockProductionTimers(target);
             }
         }
@@ -8034,17 +8114,6 @@ namespace Oxide.Plugins
 
             production = settings.ForTier(GeneTier(animal, gene));
             return production != null;
-        }
-
-        private float LivestockBestOfBreed(LivestockAnimal animal, int amount, float interval, bool wool)
-        {
-            if (amount <= 0 || interval <= 0f) return 0f;
-            var good = Ore.LivestockProduction[LivestockKey(animal)].ForTier(LivestockGeneTier.Good);
-            var goodAmount = wool ? good.WoolAmount : good.MilkAmount;
-            var goodInterval = wool ? good.WoolCooldownSeconds : good.MilkCooldownSeconds;
-            return goodAmount > 0 && goodInterval > 0f
-                ? Mathf.Clamp01((amount / interval) / (goodAmount / goodInterval))
-                : 0f;
         }
 
         private static string LivestockKey(LivestockAnimal animal)
@@ -8149,26 +8218,26 @@ namespace Oxide.Plugins
         private static class Cow_TryGetYield_Patch
         {
             private static void Postfix(Cow __instance, [HarmonyArgument(0)] ref ItemDefinition item,
-                [HarmonyArgument(1)] ref int amount, [HarmonyArgument(2)] ref float interval,
-                [HarmonyArgument(3)] ref float bestOfBreed, ref bool __result)
+                [HarmonyArgument(1)] ref int amount, [HarmonyArgument(2)] ref float interval, ref bool __result)
             {
                 if (_instance?.TryGetLivestockProduction(__instance, LivestockGene.Yield, out var production) == true)
                 {
                     amount = Math.Max(0, production.MilkAmount);
-                    interval = Math.Max(0f, production.MilkCooldownSeconds);
-                    bestOfBreed = _instance.LivestockBestOfBreed(__instance, amount, interval, wool: false);
-                    __result = item != null && amount > 0 && interval > 0f;
+                    if (IsLivestockIntervalValid(production.MilkCooldownSeconds))
+                        interval = production.MilkCooldownSeconds;
+                    __result = item != null && amount > 0 && interval >= 0f;
                 }
             }
         }
 
-        private bool TryGetLivestockWoolAmount(Sheep sheep, ItemAmount item, out int amount)
+        private bool TryGetLivestockWoolAmount(Sheep sheep, ItemAmount item, out int amount, float scale = 1f)
         {
             amount = 0;
             if (item?.itemDef == null || item.amount <= 0f
                 || !string.Equals(item.itemDef.shortname, "wool", StringComparison.OrdinalIgnoreCase)
                 || !TryGetLivestockProduction(sheep, LivestockGene.Yield, out var production)) return false;
-            amount = Math.Max(0, production.WoolAmount);
+            amount = production.WoolAmount <= 0 || float.IsNaN(scale) || scale <= 0f ? 0
+                : (int)Math.Min(int.MaxValue, Math.Round((double)Math.Max(0, production.WoolAmount) * scale, MidpointRounding.ToEven));
             return true;
         }
 
@@ -8190,9 +8259,9 @@ namespace Oxide.Plugins
         [HarmonyPatch(typeof(Sheep), nameof(Sheep.FleeceAmount))]
         private static class Sheep_FleeceAmount_Patch
         {
-            private static void Postfix(Sheep __instance, [HarmonyArgument(0)] ItemAmount item, ref int __result)
+            private static void Postfix(Sheep __instance, [HarmonyArgument(0)] ItemAmount item, [HarmonyArgument(1)] float scale, ref int __result)
             {
-                if (_instance?.TryGetLivestockWoolAmount(__instance, item, out var amount) == true)
+                if (_instance?.TryGetLivestockWoolAmount(__instance, item, out var amount, scale) == true)
                     __result = amount;
             }
         }
@@ -8200,9 +8269,9 @@ namespace Oxide.Plugins
         [HarmonyPatch(typeof(Sheep), nameof(Sheep.ShornAmount))]
         private static class Sheep_ShornAmount_Patch
         {
-            private static void Postfix(Sheep __instance, [HarmonyArgument(0)] ItemAmount item, ref int __result)
+            private static void Postfix(Sheep __instance, [HarmonyArgument(0)] ItemAmount item, [HarmonyArgument(1)] float scale, ref int __result)
             {
-                if (_instance?.TryGetLivestockWoolAmount(__instance, item, out var amount) != true) return;
+                if (_instance?.TryGetLivestockWoolAmount(__instance, item, out var amount, scale) != true) return;
                 int count = LivestockWoolShornCount(__instance);
                 __result = LivestockWoolCumulativeAmount(amount, count) - LivestockWoolCumulativeAmount(amount, count - 1);
             }
@@ -8222,14 +8291,13 @@ namespace Oxide.Plugins
         private static class Sheep_TryGetYield_Patch
         {
             private static void Postfix(Sheep __instance, [HarmonyArgument(0)] ref ItemDefinition item,
-                [HarmonyArgument(1)] ref int amount, [HarmonyArgument(2)] ref float interval,
-                [HarmonyArgument(3)] ref float bestOfBreed, ref bool __result)
+                [HarmonyArgument(1)] ref int amount, [HarmonyArgument(2)] ref float interval, ref bool __result)
             {
                 if (_instance?.TryGetLivestockProduction(__instance, LivestockGene.Yield, out var production) == true)
                 {
-                    interval = Math.Max(0f, production.WoolCooldownSeconds);
-                    bestOfBreed = _instance.LivestockBestOfBreed(__instance, amount, interval, wool: true);
-                    __result = item != null && amount > 0 && interval > 0f;
+                    if (IsLivestockIntervalValid(production.WoolCooldownSeconds))
+                        interval = production.WoolCooldownSeconds;
+                    __result = item != null && amount > 0 && interval >= 0f;
                 }
             }
         }
@@ -8237,84 +8305,67 @@ namespace Oxide.Plugins
         [HarmonyPatch(typeof(Cow), nameof(Cow.TryMilk))]
         private static class Cow_TryMilk_Patch
         {
-            private static bool Prefix(Cow __instance, ref bool __result, out LivestockCooldownState __state)
+            private static bool Prefix(Cow __instance, ref bool __result)
+            {
+                if (_instance?.TryGetLivestockProduction(__instance, LivestockGene.Yield, out var production) != true
+                    || production.MilkAmount > 0) return true;
+                __result = false;
+                return false;
+            }
+        }
+
+        // Rust can start or restart production without a player interaction.
+        [HarmonyPatch]
+        private static class LivestockProduction_StartYieldTimer_Patch
+        {
+            private static IEnumerable<MethodBase> TargetMethods()
+            {
+                yield return AccessTools.Method(typeof(Cow), "RefreshProduction");
+                yield return AccessTools.Method(typeof(Cow), "RestartProductionForGenes");
+                yield return AccessTools.Method(typeof(Sheep), "RefreshProduction");
+                yield return AccessTools.Method(typeof(Sheep), "StartRegrowing");
+            }
+
+            private static void Prefix(LivestockAnimal __instance, MethodBase __originalMethod, out LivestockCooldownState __state)
             {
                 __state = default;
-                if (_instance?.TryGetLivestockProduction(__instance, LivestockGene.Yield, out var production) != true) return true;
-                if (production.MilkAmount <= 0)
+                if (_instance == null) return;
+                var timer = (__instance is Cow ? CowMilkTimerField : SheepWoolTimerField)?.GetValue(__instance) as PersistentTimer;
+                // RefreshProduction uses RunWhile, which leaves a running timer in place.
+                if (timer == null || (__originalMethod.Name == "RefreshProduction" && timer.IsRunning)) return;
+                __state.Timer = timer;
+                __state.Rate = 1f;
+                if (!_instance.TryGetLivestockProduction(__instance, LivestockGene.Yield, out var production)) return;
+
+                var seconds = __instance is Cow ? production.MilkCooldownSeconds : production.WoolCooldownSeconds;
+                if (!IsLivestockIntervalValid(seconds)) return;
+                var scale = Math.Max(0.01f, __instance.GeneScale(LivestockGene.Yield));
+                var cooldown = (float)Math.Min(float.MaxValue, (double)seconds * scale);
+                float original;
+                if (__instance is Cow cow)
                 {
-                    __result = false;
-                    return false;
+                    original = cow.MilkCooldown;
+                    cow.MilkCooldown = cooldown;
                 }
-                if (float.IsNaN(production.MilkCooldownSeconds) || float.IsInfinity(production.MilkCooldownSeconds) || production.MilkCooldownSeconds < 0f) return true;
-                __state = new LivestockCooldownState { Applied = true, Original = __instance.MilkCooldown };
-                __instance.MilkCooldown = (float)Math.Min(float.MaxValue, (double)Math.Max(0f, production.MilkCooldownSeconds) * Math.Max(0.01f, __instance.GeneScale(LivestockGene.Yield)));
-                return true;
-            }
-
-            private static void Postfix(Cow __instance, bool __result, LivestockCooldownState __state)
-            {
-                if (__result) _instance?.RememberLivestockTimerStart(__instance, 5, __state.Applied, __state.Applied ? __state.Original : __instance.MilkCooldown);
-                Restore(__instance, __state);
-            }
-            private static Exception Finalizer(Cow __instance, LivestockCooldownState __state, Exception __exception)
-            {
-                Restore(__instance, __state);
-                return __exception;
-            }
-
-            private static void Restore(Cow animal, LivestockCooldownState state)
-            {
-                if (state.Applied) animal.MilkCooldown = state.Original;
-            }
-        }
-
-        [HarmonyPatch(typeof(Sheep), nameof(Sheep.Shear))]
-        private static class Sheep_Shear_Patch
-        {
-            private static void Prefix(Sheep __instance, out LivestockCooldownState __state)
-            {
-                __state = default;
-                if (_instance?.TryGetLivestockProduction(__instance, LivestockGene.Yield, out var production) != true) return;
-                if (float.IsNaN(production.WoolCooldownSeconds) || float.IsInfinity(production.WoolCooldownSeconds) || production.WoolCooldownSeconds < 0f) return;
-                __state = new LivestockCooldownState { Applied = true, Original = __instance.ShearCooldown };
-                __instance.ShearCooldown = (float)Math.Min(float.MaxValue, (double)Math.Max(0f, production.WoolCooldownSeconds) * Math.Max(0.01f, __instance.GeneScale(LivestockGene.Yield)));
-            }
-
-            private static void Postfix(Sheep __instance, bool __result, LivestockCooldownState __state)
-            {
-                if (__result) _instance?.RememberLivestockTimerStart(__instance, 6, __state.Applied, __state.Applied ? __state.Original : __instance.ShearCooldown);
-                Restore(__instance, __state);
-            }
-            private static Exception Finalizer(Sheep __instance, LivestockCooldownState __state, Exception __exception)
-            {
-                Restore(__instance, __state);
-                return __exception;
-            }
-
-            private static void Restore(Sheep animal, LivestockCooldownState state)
-            {
-                if (state.Applied) animal.ShearCooldown = state.Original;
-            }
-        }
-
-        [HarmonyPatch(typeof(LivestockAnimal), "StartDungTimer")]
-        private static class LivestockAnimal_StartDungTimer_Patch
-        {
-            private static void Prefix(LivestockAnimal __instance, out LivestockCooldownState __state)
-            {
-                __state = default;
-                if (_instance?.TryGetLivestockProduction(__instance, LivestockGene.Dung, out var production) != true) return;
-                if (float.IsNaN(production.DungIntervalSeconds) || float.IsInfinity(production.DungIntervalSeconds) || production.DungIntervalSeconds < 0f) return;
-                __state = new LivestockCooldownState { Applied = true, Original = __instance.DungInterval };
-                __instance.DungInterval = (float)Math.Min(float.MaxValue, (double)Math.Max(1f, production.DungIntervalSeconds) * Math.Max(0.01f, __instance.GeneScale(LivestockGene.Dung)));
+                else
+                {
+                    var sheep = (Sheep)__instance;
+                    original = sheep.ShearCooldown;
+                    sheep.ShearCooldown = cooldown;
+                }
+                __state.Original = original;
+                __state.Rate = LivestockTimerMultiplier(seconds, original / scale);
             }
 
             private static void Postfix(LivestockAnimal __instance, LivestockCooldownState __state)
             {
-                _instance?.RememberLivestockTimerStart(__instance, 4, __state.Applied, __state.Applied ? __state.Original : __instance.DungInterval);
                 Restore(__instance, __state);
+                if (_instance == null || __state.Timer?.IsRunning != true) return;
+                var rates = _instance._livestockTimerRates.GetOrCreateValue(__instance);
+                if (__instance is Cow) rates.Milk = __state.Rate;
+                else rates.Wool = __state.Rate;
             }
+
             private static Exception Finalizer(LivestockAnimal __instance, LivestockCooldownState __state, Exception __exception)
             {
                 Restore(__instance, __state);
@@ -8323,7 +8374,42 @@ namespace Oxide.Plugins
 
             private static void Restore(LivestockAnimal animal, LivestockCooldownState state)
             {
-                if (state.Applied) animal.DungInterval = state.Original;
+                if (!state.Original.HasValue) return;
+                if (animal is Cow cow) cow.MilkCooldown = state.Original.Value;
+                else if (animal is Sheep sheep) sheep.ShearCooldown = state.Original.Value;
+            }
+        }
+
+        [HarmonyPatch(typeof(LivestockAnimal), "StartDungTimer")]
+        private static class LivestockAnimal_StartDungTimer_Patch
+        {
+            private static void Prefix(LivestockAnimal __instance, out (float? Original, float Rate, bool UseLegacyMinimum) __state)
+            {
+                __state = (null, 1f, false);
+                if (_instance?.TryGetLivestockProduction(__instance, LivestockGene.Dung, out var production) != true) return;
+                if (!IsLivestockIntervalValid(production.DungIntervalSeconds)) return;
+                var seconds = ConfiguredDungInterval(production.DungIntervalSeconds);
+                var scale = Math.Max(0.01f, __instance.GeneScale(LivestockGene.Dung));
+                __state = (__instance.DungInterval, LivestockTimerMultiplier(seconds, __instance.DungInterval / scale),
+                    production.DungIntervalSeconds == 0f);
+                __instance.DungInterval = (float)Math.Min(float.MaxValue, (double)seconds * scale);
+            }
+
+            private static void Postfix(LivestockAnimal __instance, (float? Original, float Rate, bool UseLegacyMinimum) __state)
+            {
+                if (__state.Original.HasValue) __instance.DungInterval = __state.Original.Value;
+                if (_instance == null) return;
+                _instance._livestockTimerRates.GetOrCreateValue(__instance).Dung = __state.Rate;
+                if (!__state.Original.HasValue || AnimalDungTimerField?.GetValue(__instance) is not PersistentTimer timer || !timer.IsRunning)
+                    return;
+                if (float.IsPositiveInfinity(timer.Duration)) timer.Start(float.MaxValue);
+                else if (!(timer.Duration > 0f) || (__state.UseLegacyMinimum && timer.Duration < 1f)) timer.Start(1f);
+            }
+
+            private static Exception Finalizer(LivestockAnimal __instance, (float? Original, float Rate, bool UseLegacyMinimum) __state, Exception __exception)
+            {
+                if (__state.Original.HasValue) __instance.DungInterval = __state.Original.Value;
+                return __exception;
             }
         }
 
@@ -8333,11 +8419,12 @@ namespace Oxide.Plugins
             private static void Postfix(LivestockAnimal __instance, ref float __result)
             {
                 if (_instance?.TryGetLivestockProduction(__instance, LivestockGene.Dung, out var production) != true) return;
-                if (float.IsNaN(production.DungIntervalSeconds) || float.IsInfinity(production.DungIntervalSeconds) || production.DungIntervalSeconds < 0f) return;
+                if (!IsLivestockIntervalValid(production.DungIntervalSeconds)) return;
+                var seconds = ConfiguredDungInterval(production.DungIntervalSeconds);
                 var vanillaBase = __instance.DungInterval / Math.Max(0.01f, __instance.GeneScale(LivestockGene.Dung));
                 __result = vanillaBase > 0f
-                    ? (float)Math.Min(float.MaxValue, (double)__result * Math.Max(1f, production.DungIntervalSeconds) / vanillaBase)
-                    : Math.Max(1f, production.DungIntervalSeconds);
+                    ? (float)Math.Min(float.MaxValue, (double)__result * seconds / vanillaBase)
+                    : seconds;
             }
         }
 
@@ -8533,9 +8620,33 @@ namespace Oxide.Plugins
             return inferred;
         }
 
+        private static readonly HashSet<string> DriftwoodPrefabs = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            DRIFTWOOD_PREFAB,
+            "assets/bundled/prefabs/autospawn/resource/driftwood/driftwood_2.prefab",
+            "assets/bundled/prefabs/autospawn/resource/driftwood/driftwood_3.prefab",
+            "assets/bundled/prefabs/autospawn/resource/driftwood/driftwood_4.prefab",
+            "assets/bundled/prefabs/autospawn/resource/driftwood/driftwood_5.prefab",
+            "assets/bundled/prefabs/autospawn/resource/driftwood/driftwood_set_1.prefab",
+            "assets/bundled/prefabs/autospawn/resource/driftwood/driftwood_set_2.prefab",
+            "assets/bundled/prefabs/autospawn/resource/driftwood/driftwood_set_3.prefab"
+        };
+
+        private static readonly HashSet<string> DeadLogPrefabs = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            DEAD_LOG_PREFAB,
+            "assets/bundled/prefabs/autospawn/resource/logs_wet/dead_log_b.prefab",
+            "assets/bundled/prefabs/autospawn/resource/logs_wet/dead_log_c.prefab",
+            "assets/bundled/prefabs/autospawn/resource/logs_dry/dead_log_a.prefab",
+            "assets/bundled/prefabs/autospawn/resource/logs_dry/dead_log_b.prefab",
+            "assets/bundled/prefabs/autospawn/resource/logs_dry/dead_log_c.prefab"
+        };
+
         private static OreType? InferOreTypeFromPrefabUncached(string prefab)
         {
             var p = prefab;
+            if (DriftwoodPrefabs.Contains(p)) return OreType.Driftwood;
+            if (DeadLogPrefabs.Contains(p)) return OreType.DeadLog;
             if (p.Contains("halloween", StringComparison.OrdinalIgnoreCase))
             {
                 if (p.Contains("bone", StringComparison.OrdinalIgnoreCase)) return OreType.CollectHalloweenBone;
@@ -9061,7 +9172,8 @@ namespace Oxide.Plugins
             {
                 if (TryGetNpcHarvestSettings(entity, out var harvest))
                     return harvest.OverrideGatherAmounts && harvest.GatherOutputs is { Count: > 0 };
-                var type = entity is TreeEntity ? OreType.Tree : InferOreTypeFromPrefab(entity.PrefabName);
+                var type = InferOreTypeFromPrefab(entity.PrefabName);
+                if (!type.HasValue && entity is TreeEntity) type = OreType.Tree;
                 node = type.HasValue && IsNodeType(type.Value) ? GetOreTypeSettings(type.Value) : null;
             }
             return node is { OverrideGatherAmounts: true, GatherOutputs: { Count: > 0 } };
