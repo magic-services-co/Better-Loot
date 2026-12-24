@@ -29,7 +29,7 @@ using Rust;
 
 namespace Oxide.Plugins
 {
-    [Info("BetterLoot", "MagicServices.co // TGWA", "4.5.6")]
+    [Info("BetterLoot", "MagicServices.co // TGWA", "4.5.7")]
     [Description("Loot container editor with rarity support, plus optional ore and collectable spawning | Previously maintained and updated by Khan & Tryhard")]
     public class BetterLoot : RustPlugin
     {
@@ -267,8 +267,8 @@ namespace Oxide.Plugins
             new[]
             {
                 "assets/prefabs/npc/m2bradley/bradleyapc.prefab",
-                "assets/prefabs/npc/m2bradley/m2bradley.prefab",
                 "assets/prefabs/npc/m2bradley/servergibs_bradley.prefab",
+                "assets/prefabs/npc/m2bradley/m2bradley.prefab",
                 "servergibs_bradley"
             },
             new[]
@@ -302,7 +302,7 @@ namespace Oxide.Plugins
         private readonly HashSet<OreType> _nativeSuppressedTypes = new HashSet<OreType>();
         private readonly HashSet<string> _failedSpawnPrefabs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private Coroutine cleanupCoroutine;
-        private bool _harmonyPatchesApplied;
+        private readonly HashSet<Type> _patchedHarmonyTypes = new HashSet<Type>();
         private bool _oreSystemStarted;
         private bool _hasShouldBLPopulateContainer;
         private bool _hasShouldBLPopulateNpc;
@@ -1908,7 +1908,7 @@ namespace Oxide.Plugins
 
                     // Ensure items are valid
                     List<string> invalidItemPrefabs = Pool.Get<List<string>>();
-                    invalidItemPrefabs.AddRange(profileData.ItemList.Keys.Where(key => !ItemManager.itemDictionaryByName.ContainsKey(UniqueTagREGEX.Replace(key.ToLower(), string.Empty))));
+                    invalidItemPrefabs.AddRange(profileData.ItemList.Keys.Where(key => !ItemManager.itemDictionaryByName.ContainsKey(StripUniqueTag(key.ToLower()))));
 
                     if (invalidItemPrefabs.Count > 0)
                         Log($"Unresolved items retained for future game updates: ({string.Join(", ", invalidItemPrefabs)})");
@@ -2715,18 +2715,19 @@ namespace Oxide.Plugins
 
                 if (!DoProbabilitiesExist)
                 { // Updates and uses probalistic probability based off of only enabled profiles
-                    List<LootProfileImport> enabledProfileImports = new List<LootProfileImport>();
+                    var enabledProbabilities = _cumulativeScratch;
+                    enabledProbabilities.Clear();
                     for (int i = 0; i < LootProfiles.Count; i++)
                     {
                         var _profile = LootProfiles[i];
                         if (_profile.Enabled)
                         {
-                            enabledProfileImports.Add(_profile);
+                            enabledProbabilities.Add(_profile.LootProfileProbability);
                             this._enabledProfiles.Add(i);
                         }
                     }
 
-                    UpdateProbabilities(enabledProfileImports.Select(x => x.LootProfileProbability));
+                    UpdateProbabilities(enabledProbabilities);
                 }
 
                 int randomProfileIndex = GetRandomIndex();
@@ -2756,6 +2757,23 @@ namespace Oxide.Plugins
 
             [JsonIgnore]
             private List<KeyValuePair<string, LootRNG>>? _orderedItems;
+            [JsonIgnore]
+            internal bool? CachedInvalid;
+
+            [JsonIgnore]
+            private static readonly List<double> _probabilityScratch = new List<double>();
+
+            internal void RefreshItemProbabilities()
+            {
+                _probabilityScratch.Clear();
+                if (ItemList is not null)
+                {
+                    foreach (var item in ItemList.Values)
+                        _probabilityScratch.Add(item?.Probability ?? 0d);
+                }
+
+                UpdateProbabilities(_probabilityScratch);
+            }
 
             public LootProfile(Dictionary<string, LootRNG> ItemList, bool Enabled = true)
             {
@@ -2852,10 +2870,55 @@ namespace Oxide.Plugins
         }
 
         private static bool HasInvalidLootProfile(LootProfile? profile)
-            => profile is null || profile.ItemList is null
-                || profile.GuaranteedItems?.Values.Any(item => item is null) == true
-                || profile.ItemList.Values.Any(item => item is null || item.Amount is null
-                    || item.Amount.additionalItems?.Values.Any(bonus => bonus is null) == true);
+        {
+            if (profile is null)
+                return true;
+            if (profile.CachedInvalid.HasValue)
+                return profile.CachedInvalid.Value;
+
+            bool invalid = profile.ItemList is null;
+            if (!invalid && profile.GuaranteedItems is not null)
+            {
+                foreach (var item in profile.GuaranteedItems.Values)
+                {
+                    if (item is null)
+                    {
+                        invalid = true;
+                        break;
+                    }
+                }
+            }
+
+            if (!invalid)
+            {
+                foreach (var item in profile.ItemList.Values)
+                {
+                    if (item is null || item.Amount is null)
+                    {
+                        invalid = true;
+                        break;
+                    }
+
+                    if (item.Amount.additionalItems is null)
+                        continue;
+
+                    foreach (var bonus in item.Amount.additionalItems.Values)
+                    {
+                        if (bonus is null)
+                        {
+                            invalid = true;
+                            break;
+                        }
+                    }
+
+                    if (invalid)
+                        break;
+                }
+            }
+
+            profile.CachedInvalid = invalid;
+            return invalid;
+        }
 
         #region Loot Entry
         public class LootEntrySettings : ItemTextSettings
@@ -3051,6 +3114,8 @@ namespace Oxide.Plugins
             public int maxMods; // Maximum amount of mods the item can have.
             [JsonIgnore]
             private List<double> _culminativeProbabilities = new List<double>();
+            [JsonIgnore]
+            private List<KeyValuePair<string, ItemModEntry>>? _orderedMods;
             #endregion
             public class ItemModEntry
             {
@@ -3127,6 +3192,22 @@ namespace Oxide.Plugins
                 }
             }
 
+            private List<KeyValuePair<string, ItemModEntry>> GetOrderedMods()
+            {
+                var itemMods = AttachmentSettings?.itemMods;
+                if (itemMods == null || itemMods.Count == 0)
+                    return _orderedMods ??= new List<KeyValuePair<string, ItemModEntry>>();
+
+                if (_orderedMods == null || _orderedMods.Count != itemMods.Count)
+                {
+                    _orderedMods = new List<KeyValuePair<string, ItemModEntry>>(itemMods.Count);
+                    foreach (var kv in itemMods)
+                        _orderedMods.Add(kv);
+                }
+
+                return _orderedMods;
+            }
+
             // Get random attachment from list
             public Item? GetRandomItemMod()
             {
@@ -3140,7 +3221,11 @@ namespace Oxide.Plugins
                 if (itemIndex >= AttachmentSettings.itemMods.Count)
                     return null;
 
-                var entry = AttachmentSettings.itemMods.ElementAt(itemIndex);
+                var orderedMods = GetOrderedMods();
+                if (itemIndex >= orderedMods.Count)
+                    return null;
+
+                var entry = orderedMods[itemIndex];
 
                 // Create Item
                 Item item = ItemManager.CreateByName(entry.Key);
@@ -3342,7 +3427,7 @@ namespace Oxide.Plugins
 
         LootableCorpse? OnCorpsePopulate(BaseEntity npcPlayer, LootableCorpse corpse)
         {
-            if (corpse?.net != null && npcPlayer != null && !string.IsNullOrEmpty(npcPlayer.PrefabName))
+            if (HasAnyNpcHarvestOverride() && corpse?.net != null && npcPlayer != null && !string.IsNullOrEmpty(npcPlayer.PrefabName))
                 _corpseNpcPrefabs[corpse.net.ID.Value] = npcPlayer.PrefabName;
 
             if (!Initialized || npcPlayer == null || corpse == null)
@@ -3582,7 +3667,7 @@ namespace Oxide.Plugins
                     if (!string.IsNullOrEmpty(item.Rarity) || string.IsNullOrWhiteSpace(item.Shortname))
                         continue;
 
-                    string lookup = UniqueTagREGEX.Replace(item.Shortname, string.Empty)
+                    string lookup = StripUniqueTag(item.Shortname)
                         .Replace(".blueprint", string.Empty, StringComparison.OrdinalIgnoreCase);
                     if (ItemManager.FindItemDefinition(lookup) is not { } rarityDef)
                         continue;
@@ -3770,7 +3855,7 @@ namespace Oxide.Plugins
                         if (string.IsNullOrWhiteSpace(item.Shortname))
                             continue;
 
-                        string itemName = UniqueTagREGEX.Replace(item.Shortname, string.Empty);
+                        string itemName = StripUniqueTag(item.Shortname);
                         bool spawnAsBlueprint = itemName.EndsWith(".blueprint", StringComparison.OrdinalIgnoreCase);
                         itemName = itemName.Replace(".blueprint", string.Empty, StringComparison.OrdinalIgnoreCase);
 
@@ -4161,7 +4246,7 @@ namespace Oxide.Plugins
 
             void scanEntry(string itemKey, LootEntrySettings itemEntry, string lootTableKey, ref bool modificationFlag)
             {
-                var defName = UniqueTagREGEX.Replace(itemKey, string.Empty).Replace(".blueprint", string.Empty);
+                var defName = StripUniqueTag(itemKey).Replace(".blueprint", string.Empty);
                 
                 // Warning
                 if (!ItemManagerItemNamesList.Contains(defName, StringComparer.OrdinalIgnoreCase))
@@ -4298,7 +4383,7 @@ namespace Oxide.Plugins
 
                         if (properties.ItemEntryModifications is not null)
                         {
-                            string defName = UniqueTagREGEX.Replace(item.Shortname, string.Empty);
+                            string defName = StripUniqueTag(item.Shortname);
                             properties.ItemEntryModifications.AmmunitionSettings ??= new ItemEntrySettings.AmmoSettings();
                             scanWeaponEntry(item.Shortname, defName, properties, lootTableKey, ref modificationFlag, false);
                             item.ItemEntryModifications = properties.ItemEntryModifications;
@@ -4407,7 +4492,7 @@ namespace Oxide.Plugins
                     #endregion
 
                     bool isBP = itemEntry.Key.EndsWith(".blueprint", StringComparison.OrdinalIgnoreCase);
-                    var def = ItemManager.FindItemDefinition(UniqueTagREGEX.Replace(itemEntry.Key.Replace(".blueprint", string.Empty), string.Empty));
+                    var def = ItemManager.FindItemDefinition(StripUniqueTag(itemEntry.Key.Replace(".blueprint", string.Empty)));
 
                     if (def is not null)
                     {
@@ -4730,7 +4815,7 @@ namespace Oxide.Plugins
             if (HasInvalidLootProfile(lootProfile))
                 return;
             if (!lootProfile.DoProbabilitiesExist)
-                lootProfile.UpdateProbabilities(lootProfile.ItemList.Select(x => x.Value.Probability));
+                lootProfile.RefreshItemProbabilities();
 
             (itemInfo, bonusItems) = lootProfile.GetItem(currentItemEntries);
             if (itemInfo == null)
@@ -5228,59 +5313,102 @@ namespace Oxide.Plugins
 
             var count = spawns.Count;
             long racelimit = (long)count * count;
+            const float cellSize = 0.25f;
+            const float stackDistSqr = cellSize * cellSize;
 
+            var buckets = new Dictionary<long, List<int>>(count);
+            for (var i = 0; i < count; i++)
+            {
+                var position = spawns[i].transform.position;
+                long key = StackCellKey(position.x, position.z, cellSize);
+                if (!buckets.TryGetValue(key, out var bucket))
+                {
+                    bucket = new List<int>(4);
+                    buckets[key] = bucket;
+                }
+                bucket.Add(i);
+            }
+
+            var candidates = Pool.Get<List<int>>();
+            candidates.Clear();
             long antirace = 0;
             var deleted = 0;
-            const float stackDistSqr = 0.25f * 0.25f;
 
             for (var i = 0; i < count; i++)
             {
                 var box = spawns[i];
+                if (box is null || box.IsDestroyed)
+                    continue;
+
                 var posX = box.transform.position.x;
+                var posY = box.transform.position.y;
                 var posZ = box.transform.position.z;
 
                 if (++antirace > racelimit)
                 {
+                    Pool.FreeUnmanaged(ref candidates);
                     Pool.FreeUnmanaged(ref spawns);
                     return;
                 }
 
-                var next = i + 1;
-                while (next < count)
+                candidates.Clear();
+                int minCellX = Mathf.FloorToInt(posX / cellSize);
+                int maxCellX = Mathf.FloorToInt((posX + cellSize - 0.0001f) / cellSize);
+                int minCellZ = Mathf.FloorToInt((posZ - cellSize) / cellSize);
+                int maxCellZ = Mathf.FloorToInt((posZ + cellSize) / cellSize);
+                for (int cellX = minCellX; cellX <= maxCellX; cellX++)
                 {
-                    var box2 = spawns[next];
+                    for (int cellZ = minCellZ; cellZ <= maxCellZ; cellZ++)
+                    {
+                        if (!buckets.TryGetValue(StackCellKey(cellX, cellZ), out var bucket))
+                            continue;
+
+                        for (int b = 0; b < bucket.Count; b++)
+                        {
+                            int index = bucket[b];
+                            if (index > i)
+                                candidates.Add(index);
+                        }
+                    }
+                }
+
+                candidates.Sort();
+                for (int c = 0; c < candidates.Count; c++)
+                {
+                    var box2 = spawns[candidates[c]];
+                    if (box2 is null || box2.IsDestroyed)
+                        continue;
+
                     var dx = posX - box2.transform.position.x;
                     var dz = posZ - box2.transform.position.z;
-                    var dy = box.transform.position.y - box2.transform.position.y;
+                    var dy = posY - box2.transform.position.y;
                     var distanceSqr = dx * dx + dy * dy + dz * dz;
 
                     if (++antirace > racelimit)
                     {
+                        Pool.FreeUnmanaged(ref candidates);
                         Pool.FreeUnmanaged(ref spawns);
                         return;
                     }
+
+                    if (box2.transform.position.x - posX >= cellSize)
+                        break;
 
                     if (distanceSqr < stackDistSqr && box.prefabID == box2.prefabID &&
                         box.OwnerID == 0 && box2.OwnerID == 0 &&
                         box.GetParentEntity() == null && box2.GetParentEntity() == null &&
                         Quaternion.Angle(box.transform.rotation, box2.transform.rotation) < 1f)
                     {
-                        spawns.RemoveAt(next);
-                        count--;
-
                         if (box2 is BaseEntity _box2 && !_box2.IsDestroyed)
                         {
                             _box2.KillMessage();
                             deleted++;
                         }
                     }
-                    else if (box2.transform.position.x - posX >= 0.25f)
-                        break;
-                    else
-                        next++;
                 }
             }
 
+            Pool.FreeUnmanaged(ref candidates);
             Pool.FreeUnmanaged(ref spawns);
 
             if (deleted > 0)
@@ -5288,6 +5416,12 @@ namespace Oxide.Plugins
             else
                 Log($"No stacked LootContainer found.");
         }
+
+        private static long StackCellKey(float x, float z, float cellSize)
+            => StackCellKey(Mathf.FloorToInt(x / cellSize), Mathf.FloorToInt(z / cellSize));
+
+        private static long StackCellKey(int cellX, int cellZ)
+            => ((long)cellX << 32) ^ (uint)cellZ;
 
         // Mighty RNG but without the rarity bias for item selection. Random entry is selected within the list's index.
         private (ItemConvertInfo? item, List<ItemConvertInfo>? bonusItems) UngroupedFlatSelect(PrefabLoot entry, HashSet<string> currentItemEntries, bool blockBPs = false)
@@ -6411,6 +6545,8 @@ namespace Oxide.Plugins
 
         // Avoid invalid/missing manifest paths and resolve moved prefabs only
         // when the filename identifies a unique manifest entry.
+        // GameManager.FindPrefab logs when a prefab lives in an asset scene
+        // the dedicated server has not loaded, such as client gibs and models.
         private static GameObject FindLoadedPrefab(string prefabPath)
         {
             if (string.IsNullOrEmpty(prefabPath)
@@ -6420,6 +6556,11 @@ namespace Oxide.Plugins
 
             prefabPath = ResolveManifestPrefab(prefabPath);
             if (prefabPath == null)
+                return null;
+
+            prefabPath = prefabPath.ToLowerInvariant();
+            if (FileSystem.Backend is AssetBundleBackend bundles
+                && bundles.IsWaitingForAssetScene(prefabPath))
                 return null;
 
             return GameManager.server.FindPrefab(prefabPath);
@@ -6946,6 +7087,8 @@ namespace Oxide.Plugins
                 Subscribe(nameof(OnEntitySpawned));
             else
                 Unsubscribe(nameof(OnEntitySpawned));
+
+            PatchNestedClasses();
         }
 
         private void UnsubscribeOreHooks()
@@ -6962,24 +7105,66 @@ namespace Oxide.Plugins
 
         private void PatchNestedClasses()
         {
-            if (_harmonyPatchesApplied) return;
-
             foreach (var type in typeof(BetterLoot).GetNestedTypes(BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.Public))
             {
                 var harmonyPatchAttributes = type.GetCustomAttributes(typeof(HarmonyPatch), true);
                 if (harmonyPatchAttributes is not { Length: > 0 }) continue;
+                if (!ShouldApplyHarmonyPatch(type) || !_patchedHarmonyTypes.Add(type)) continue;
                 try 
                 { 
                     HarmonyInstance.CreateClassProcessor(type).Patch();
                 }
                 catch (Exception ex) 
                 { 
+                    _patchedHarmonyTypes.Remove(type);
                     PrintError($"[HARMONY] Failed to patch {type.Name}: {ex.Message}"); 
                 }
             }
-
-            _harmonyPatchesApplied = true;
         }
+
+        private bool ShouldApplyHarmonyPatch(Type type)
+        {
+            string name = type.Name;
+            if (name is nameof(BaseMission_GiveRewards_Patch) or nameof(LivestockCorpse_Init_Patch))
+                return true;
+
+            if (IsLivestockProductionPatch(name))
+                return HasAnyLivestockProductionOverride();
+
+            if (name is nameof(SpawnHandler_SpawnRepeating_Patch))
+                return Ore.DisableNativeSpawning && IsOreSystemEnabled();
+
+            if (name is nameof(OreResourceEntity_OnDied_Patch))
+                return IsOreSystemEnabled();
+
+            if (IsGatherHarmonyPatch(name))
+                return HasAnyGatherAmountOverride() || HasAnyNpcHarvestOverride();
+
+            return true;
+        }
+
+        private static bool IsLivestockProductionPatch(string name)
+            => name is nameof(LivestockProduction_Save_Patch)
+                or nameof(LivestockProduction_Load_Patch)
+                or nameof(LivestockProduction_Transfer_Patch)
+                or nameof(Cow_MilkedAmount_Patch)
+                or nameof(Cow_TryGetYield_Patch)
+                or nameof(Sheep_FleeceAmount_Patch)
+                or nameof(Sheep_ShornAmount_Patch)
+                or nameof(Sheep_UnshornAmount_Patch)
+                or nameof(Sheep_TryGetYield_Patch)
+                or nameof(Cow_TryMilk_Patch)
+                or nameof(LivestockProduction_StartYieldTimer_Patch)
+                or nameof(LivestockAnimal_StartDungTimer_Patch)
+                or nameof(LivestockAnimal_NextDungInterval_Patch)
+                or nameof(LivestockAnimal_SpawnDung_Patch)
+                or nameof(LivestockDung_ItemManager_Create_Patch);
+
+        private static bool IsGatherHarmonyPatch(string name)
+            => name is nameof(ResourceDispenser_SilentYield_Patch)
+                or nameof(DispenserYield_ItemCreation_Patch)
+                or nameof(ResourceDispenser_GatherBonusScope_Patch)
+                or nameof(ResourceDispenser_GatherBonusCredit_Patch);
 
         private bool HasAnyBonusLoot()
         {
@@ -7010,6 +7195,17 @@ namespace Oxide.Plugins
                 if (pair.Settings.OverrideGatherAmounts && pair.Settings.GatherOutputs is { Count: > 0 })
                     return true;
                 if (HasCustomGatherMultiplier(pair.Settings))
+                    return true;
+            }
+            return false;
+        }
+
+        private bool HasAnyGatherAmountOverride()
+        {
+            foreach (var pair in EnumerateResourceTypes())
+            {
+                if (!IsNodeType(pair.Type) || pair.Settings is null) continue;
+                if (pair.Settings.OverrideGatherAmounts && pair.Settings.GatherOutputs is { Count: > 0 })
                     return true;
             }
             return false;
@@ -7996,7 +8192,18 @@ namespace Oxide.Plugins
         }
 
         private bool HasAnyLivestockProductionOverride()
-            => Ore?.LivestockProduction?.Values.Any(s => s?.OverrideProduction == true) == true;
+        {
+            if (Ore?.LivestockProduction == null)
+                return false;
+
+            foreach (var settings in Ore.LivestockProduction.Values)
+            {
+                if (settings?.OverrideProduction == true)
+                    return true;
+            }
+
+            return false;
+        }
 
         private void RefreshLivestockProductionTimers(bool restoreVanilla = false)
         {
@@ -8715,7 +8922,7 @@ namespace Oxide.Plugins
 
         private void OnEntitySpawned(BaseNetworkable entity)
         {
-            if (entity is LivestockAnimal animal)
+            if (entity is LivestockAnimal animal && HasAnyLivestockProductionOverride())
                 NextTick(() => RefreshLivestockProductionTimers(animal));
             if (!Ore.DisableNativeSpawning) return;
             if (entity is not BaseEntity worldEntity || worldEntity.IsDestroyed) return;
